@@ -25,8 +25,9 @@ type acmeClient struct {
 	agentName     string
 	sessionID     acp.SessionId
 	noFS          bool
-	body          *bodyWriter // ordered, buffered writes to win's body
-	writeMu       sync.Mutex  // guards inThought and keeps its marker with the chunk
+	body          *bodyWriter     // ordered, buffered writes to win's body
+	throttle      *updateThrottle // backpressure on the agent's session/update stream
+	writeMu       sync.Mutex      // guards inThought and keeps its marker with the chunk
 	promptMu      sync.Mutex
 	promptWin     *acme.Win
 	promptWinMu   sync.Mutex // guards promptWin
@@ -96,11 +97,12 @@ func Run(ctx context.Context, agentArgs []string, trace bool, resume string, noF
 		_ = cmd.Wait()
 	}()
 
+	c.throttle = newUpdateThrottle(agentStdout, maxUnhandledUpdates, updateStallTimeout)
 	var connWriter io.Writer = agentStdin
-	var connReader io.Reader = agentStdout
+	var connReader io.Reader = c.throttle
 	if trace {
 		connWriter = &traceWriter{agentStdin}
-		connReader = io.TeeReader(agentStdout, &prefixWriter{w: os.Stderr, prefix: "← "})
+		connReader = io.TeeReader(c.throttle, &prefixWriter{w: os.Stderr, prefix: "← "})
 	}
 	conn := acp.NewClientSideConnection(c, connWriter, connReader)
 
@@ -367,6 +369,9 @@ func (c *acmeClient) appendLine(s string) {
 // SessionUpdate handles streaming agent output.  It only queues text for the
 // body writer so that it returns quickly; see bodyWriter.
 func (c *acmeClient) SessionUpdate(ctx context.Context, n acp.SessionNotification) error {
+	if c.throttle != nil {
+		defer c.throttle.release()
+	}
 	u := n.Update
 	switch {
 	case u.UserMessageChunk != nil:
